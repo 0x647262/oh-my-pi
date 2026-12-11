@@ -9,7 +9,7 @@ export function fakeSshTransport(home: (target: SSHConnectionTarget) => string, 
 	const commands: Array<{ target: SSHConnectionTarget; command: string }> = [];
 	vi.spyOn(connectionManager, "ensureConnection").mockResolvedValue(undefined);
 	vi.spyOn(connectionManager, "ensureHostInfo").mockResolvedValue({
-		version: 4,
+		version: 5,
 		os: "linux",
 		shell: "sh",
 		transferShell: "sh",

@@ -1195,8 +1195,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (request.op !== "update" || request.content === undefined) {
 			throw new ToolError(updateOnlyRefusal(remote.scheme, request.op, fetched.url), { path: request.path });
 		}
+		let nextChecksum: string | undefined;
 		try {
-			await remote.hooks.update(
+			nextChecksum = await remote.hooks.update(
 				remote.url,
 				request.content,
 				fetched.checksum,
@@ -1209,7 +1210,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			throw error;
 		}
 		await Bun.write(request.path, request.content);
-		fetched.checksum = posixCksum(new TextEncoder().encode(request.content));
+		fetched.checksum = nextChecksum ?? posixCksum(new TextEncoder().encode(request.content));
 		return { written: request.content };
 	}
 

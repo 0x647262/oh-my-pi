@@ -462,8 +462,12 @@ export interface RemoteEditHooks {
 	/**
 	 * Replace the file's text in one remote operation, only while its bytes still
 	 * match `checksum` (`RemoteEditConflictError` otherwise; nothing is written).
+	 *
+	 * Returns the guard for the new contents when this scheme compares something
+	 * other than a POSIX `cksum` (e.g. SHA-256 on a Windows host), so a later write
+	 * through the same mirror can still match; `undefined` keeps `cksum`.
 	 */
-	update(url: InternalUrl, content: string, checksum: string, context?: WriteContext): Promise<void>;
+	update(url: InternalUrl, content: string, checksum: string, context?: WriteContext): Promise<string | undefined>;
 }
 
 /**

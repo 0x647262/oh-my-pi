@@ -38,6 +38,7 @@ import {
 	remoteHomeDirectory,
 	sshTargetKey,
 	statRemotePath,
+	sha256Checksum,
 	updateRemoteFileIfUnchanged,
 	writeRemoteFile,
 } from "../ssh/file-transfer";
@@ -396,18 +397,22 @@ export class SshProtocolHandler implements ProtocolHandler {
 			const content = decodeEditableText(file.bytes);
 			if (content === null)
 				throw new Error(`${canonical} is a binary or non-UTF-8 file; ssh:// edits UTF-8 text only`);
-			return { ...location, content, checksum: posixCksum(file.bytes) };
+			return { ...location, content, checksum: file.checksum ?? posixCksum(file.bytes) };
 		},
 		update: async (url, content, checksum, context) => {
 			const target = await resolveTarget(url, context?.cwd, context?.session);
 			const remotePath = await remotePathFromUrl(url, target, context?.signal);
+			const bytes = new TextEncoder().encode(content);
 			try {
-				await updateRemoteFileIfUnchanged(target, remotePath, new TextEncoder().encode(content), checksum, {
+				await updateRemoteFileIfUnchanged(target, remotePath, bytes, checksum, {
 					signal: context?.signal,
 				});
 			} catch (error) {
 				throw editTransferError(error, canonicalSshUrl(url, remotePath));
 			}
+			// A Windows driver guards on SHA-256; hand back the matching digest so a second
+			// write in the same edit call does not fall back to a POSIX cksum it cannot use.
+			return checksum.startsWith("sha256:") ? sha256Checksum(bytes) : undefined;
 		},
 	};
 

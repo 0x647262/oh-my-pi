@@ -31,14 +31,16 @@ export interface SSHHostInfo {
 	os: SSHHostOs;
 	shell: SSHHostShell;
 	/**
-	 * Shell name OMP verified can execute the POSIX transfer snippets
-	 * (`head`/`cat`/`mv`/`test`/`ls`) `ssh://` uses. Probed by running
-	 * `sh -lc` / `bash -lc` / `zsh -lc` against the remote and keeping the
-	 * first one that round-trips a known marker. Independent of `shell`
-	 * (the self-reported login shell), which may be noisy, exotic, or simply
-	 * mis-classified — only `transferShell` gates ssh:// transfers.
+	 * Shell name OMP verified can execute the transfer snippets `ssh://` runs.
+	 * Probed by running `sh -lc` / `bash -lc` / `zsh -lc` against the remote and
+	 * keeping the first one that round-trips a known marker. Independent of
+	 * `shell` (the self-reported login shell), which may be noisy, exotic, or
+	 * simply mis-classified — only `transferShell` gates ssh:// transfers.
+	 *
+	 * On a Windows host this is the PowerShell driver instead: `pwsh` (7+) or
+	 * `powershell` (5.1), whichever answered an `-EncodedCommand` probe first.
 	 */
-	transferShell?: "sh" | "bash" | "zsh";
+	transferShell?: "sh" | "bash" | "zsh" | "powershell" | "pwsh";
 	compatShell?: "bash" | "sh";
 	compatEnabled: boolean;
 }
@@ -122,7 +124,7 @@ const { dir: CONTROL_DIR, shared: CONTROL_DIR_SHARED } = resolveSshControlDir({
 });
 const CONTROL_PATH = path.join(CONTROL_DIR, CONTROL_SOCKET_BASENAME);
 const HOST_INFO_DIR = getRemoteHostDir();
-const HOST_INFO_VERSION = 4;
+const HOST_INFO_VERSION = 5;
 
 const activeHosts = new Map<string, SSHConnectionTarget>();
 const pendingConnections = new Map<string, Promise<void>>();
@@ -359,7 +361,8 @@ function parseCompatShell(value: unknown): "bash" | "sh" | undefined {
 }
 
 function parseTransferShell(value: unknown): SSHHostInfo["transferShell"] {
-	if (value === "sh" || value === "bash" || value === "zsh") return value;
+	if (value === "sh" || value === "bash" || value === "zsh" || value === "powershell" || value === "pwsh")
+		return value;
 	return undefined;
 }
 
@@ -418,6 +421,10 @@ function shouldRefreshHostInfo(host: SSHConnectionTarget, info: SSHHostInfo): bo
 	// Re-probe rather than letting the ssh:// transfer guard reject it on a
 	// stale `shell: "unknown"` classification (#3719).
 	if (info.os !== "windows" && !info.transferShell) return true;
+	// A Windows host with no driver was classified before PowerShell probing
+	// existed (or the probe failed on a stale cache); re-probe instead of letting
+	// the ssh:// guard reject it on `os: "windows"` alone.
+	if (info.os === "windows" && !info.transferShell) return true;
 	return false;
 }
 
@@ -536,6 +543,34 @@ async function probeTransferShell(
 	return { shell: undefined, uname: "" };
 }
 
+/** Marker for the Windows transfer-driver probe (PowerShell answered `-EncodedCommand`). */
+export const POWERSHELL_PROBE_MARKER = "PI_POWERSHELL_OK|";
+
+/** PowerShell candidates, best first: `pwsh` 7+ has a faster startup and Unicode-safe console. */
+const POWERSHELL_CANDIDATES = ["pwsh", "powershell"] as const;
+
+/**
+ * Find the PowerShell that can execute our transfer scripts on a Windows host.
+ *
+ * Probes with the same transport the driver uses (`-EncodedCommand`), so a
+ * candidate that answers here can also run every transfer script: `pwsh` may be
+ * absent, `powershell` 5.1 ships with Windows, and an ExecutionPolicy or a
+ * missing binary fails the probe rather than a later transfer.
+ */
+async function probePowerShellTransfer(host: SSHConnectionTarget): Promise<SSHHostInfo["transferShell"]> {
+	const script = `'${POWERSHELL_PROBE_MARKER}'+$PSVersionTable.PSVersion.Major`;
+	const encoded = Buffer.from(script, "utf16le").toString("base64");
+	for (const candidate of POWERSHELL_CANDIDATES) {
+		const probe = await runSshCaptureSync(
+			await buildRemoteCommand(host, `${candidate} -NoProfile -NonInteractive -EncodedCommand ${encoded}`),
+		);
+		if (probe.exitCode !== 0) continue;
+		if (findProbeMarker(probe.stdout, probe.stderr, POWERSHELL_PROBE_MARKER) === null) continue;
+		return candidate;
+	}
+	return undefined;
+}
+
 async function probeHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {
 	const command = `echo "${HOST_PROBE_MARKER}$OSTYPE|$SHELL|$BASH_VERSION" 2>/dev/null || echo "${HOST_PROBE_MARKER}%OS%|%COMSPEC%|"`;
 	const result = await runSshCaptureSync(await buildRemoteCommand(host, command));
@@ -543,15 +578,31 @@ async function probeHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {
 	if (payload === null) {
 		logger.debug("SSH host probe failed", { host: host.name, error: result.stderr });
 		const transferProbe = await probeTransferShell(host);
+		let os: SSHHostOs = transferProbe.shell ? (osFromUname(transferProbe.uname) ?? "unknown") : "unknown";
+		let shell: SSHHostInfo["shell"] = "unknown";
+		let transferShell = transferProbe.shell;
+		// The probe above is a POSIX command line (`… || …`); a Windows OpenSSH host
+		// whose `DefaultShell` is powershell.exe 5.1 rejects it as a ParserError, which is
+		// exactly how a real Windows host lands on this branch. Ask PowerShell directly.
+		if (!transferShell) {
+			const powerShell = await probePowerShellTransfer(host);
+			if (powerShell) {
+				os = "windows";
+				shell = "powershell";
+				transferShell = powerShell;
+			}
+		}
 		const fallback: SSHHostInfo = {
 			version: HOST_INFO_VERSION,
-			os: transferProbe.shell ? (osFromUname(transferProbe.uname) ?? "unknown") : "unknown",
-			shell: "unknown",
-			transferShell: transferProbe.shell,
+			os,
+			shell,
+			transferShell,
 			compatShell: undefined,
 			compatEnabled: false,
 		};
-		hostInfoCache.set(host.name, fallback);
+		// Persist like the resolved branch: a Windows host always lands here (the probe
+		// one-liner is POSIX-only), so skipping it re-probed on every new session.
+		await persistHostInfo(host, fallback);
 		return fallback;
 	}
 
@@ -597,13 +648,29 @@ async function probeHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {
 	// printf round-trips becomes `transferShell`; ssh:// gates on this rather
 	// than the self-reported login-shell name (#3719).
 	let transferShell: SSHHostInfo["transferShell"];
-	if (os !== "windows") {
+	if (os === "windows") {
+		// Windows has no `head`/`cat`/`mv`/`test`; the driver is PowerShell, and the
+		// probe proves the exact candidate can run an encoded script.
+		transferShell = await probePowerShellTransfer(host);
+	} else {
 		const probe = await probeTransferShell(host);
 		transferShell = probe.shell;
 		// `uname -s` from the same probe lets us recover the OS when the first
 		// probe couldn't classify it (e.g. the remote silently nuked `$OSTYPE`).
 		if (transferShell && os === "unknown") {
 			os = osFromUname(probe.uname) ?? os;
+		}
+		// The OS probe is itself a POSIX command line (`… || …`), which a Windows
+		// `DefaultShell` of powershell.exe 5.1 rejects as a ParserError. A real Windows
+		// host therefore arrives here as `unknown` with no POSIX shell, so ask PowerShell
+		// before concluding the host has no driver at all.
+		if (!transferShell) {
+			const powerShell = await probePowerShellTransfer(host);
+			if (powerShell) {
+				transferShell = powerShell;
+				os = "windows";
+				if (shell === "unknown") shell = "powershell";
+			}
 		}
 	}
 

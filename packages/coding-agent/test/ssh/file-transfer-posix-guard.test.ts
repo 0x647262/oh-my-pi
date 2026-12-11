@@ -13,12 +13,15 @@ describe("ssh file-transfer POSIX guard", () => {
 	const write = () => writeRemoteFile(target, "/tmp/x", new Uint8Array([1]), {});
 	const hostInfo = (fields: { os: "windows" | "linux"; shell: "unknown" | "powershell"; transferShell?: "bash" }) => {
 		vi.spyOn(connectionManager, "ensureConnection").mockResolvedValue(undefined);
-		vi.spyOn(connectionManager, "ensureHostInfo").mockResolvedValue({ version: 4, compatEnabled: false, ...fields });
+		vi.spyOn(connectionManager, "ensureHostInfo").mockResolvedValue({ version: 5, compatEnabled: false, ...fields });
 	};
 
 	it.each([
+		// A Windows host with neither PowerShell nor a POSIX shell has no driver.
 		[{ os: "windows", shell: "powershell" }, /Windows host.*use `bash` with a remote SSH command/],
 		[{ os: "linux", shell: "unknown" }, /no verified POSIX shell.*use `bash` with a remote SSH command/],
+		// A POSIX shell on Windows still gets `/C:/…`, which git-bash does not resolve.
+		[{ os: "windows", shell: "unknown", transferShell: "bash" }, /only verified shell is bash.*needs PowerShell/],
 	] as const)("rejects an unsupported remote before dispatch (%j)", async (fields, error) => {
 		hostInfo(fields);
 		const build = vi
